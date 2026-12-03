@@ -597,6 +597,12 @@ _HUMANIZE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("…", "..."),   # …
     ("“", '"'), ("”", '"'),          # “ ”
     ("‘", "'"), ("’", "'"),          # ‘ ’
+    # Korean/CJK corner brackets. 홑낫표 「」 stands in for single quotes and
+    # 겹낫표 『』 for double quotes (국립국어원 문장 부호), so each maps to the
+    # quote a person would type in its place.
+    ("「", "'"), ("」", "'"),          # 「 」
+    ("｢", "'"), ("｣", "'"),          # ｢ ｣ halfwidth
+    ("『", '"'), ("』", '"'),          # 『 』
     ("×", "x"),     # ×
     ("÷", "/"),     # ÷
     ("≥", ">="), ("≤", "<="), ("≈", "~="),  # ≥ ≤ ≈

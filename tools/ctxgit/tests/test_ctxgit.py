@@ -498,6 +498,12 @@ class CtxgitTest(unittest.TestCase):
         # U+2027 renders identically and shows up in model output too.
         self.assertEqual(ctxgit.humanize_output_text("A‧B"), "A/B")
 
+    def test_humanize_output_text_turns_corner_brackets_into_quotes(self) -> None:
+        # 홑낫표 is the single-quote stand-in, 겹낫표 the double-quote one.
+        self.assertEqual(ctxgit.humanize_output_text("「확인해봐」는 읽기만"), "'확인해봐'는 읽기만")
+        self.assertEqual(ctxgit.humanize_output_text("｢반각｣"), "'반각'")
+        self.assertEqual(ctxgit.humanize_output_text("『책 제목』의 「장」"), "\"책 제목\"의 '장'")
+
     def test_humanize_output_text_preserves_bullets(self) -> None:
         # A bullet opens a list item; swapping it for punctuation would break the
         # markdown rather than de-AI the prose.
