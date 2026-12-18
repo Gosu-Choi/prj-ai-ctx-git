@@ -111,6 +111,13 @@ DEFAULT_CODEX_VERBOSITY = "medium"
 DEFAULT_CODEX_REASONING = "xhigh"
 CODEX_REASONING_LEVELS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 APPROVAL_STATUSES = {"approved", "denied"}
+#: How long an approved outside-workspace target stays usable by later turns on
+#: the same branch. Before, an approval reached only the one turn it started, so
+#: a follow-up such as "다 해 줘" could not touch what had just been allowed.
+APPROVAL_GRANT_SECONDS = 24 * 3600
+#: A continuation started by an approval waits this long before it reads the
+#: grants, so a row of Approve clicks becomes one turn rather than one turn each.
+APPROVAL_SETTLE_SECONDS = 4.0
 PROJECT_ENV_ALLOWED_KEYS = {
     "BRAVE_API_KEY",
     "TELEGRAM_BOT_TOKEN",
@@ -8631,6 +8638,96 @@ def find_approval_request(store: ContextStore, branch_id: str, approval_id: str)
     return None
 
 
+def granted_external_paths(store: ContextStore, branch_id: str, now: datetime | None = None) -> list[str]:
+    """Outside-workspace targets the user approved on this branch and not since denied.
+
+    Every turn on the branch gets these, not only the turn an approval started.
+    Grants lapse after APPROVAL_GRANT_SECONDS.
+    """
+    cutoff = (now or datetime.now(timezone.utc)).timestamp() - APPROVAL_GRANT_SECONDS
+    paths: list[str] = []
+    for record in store.iter_history(branch_id):
+        decision = record.get("approvalDecision")
+        if not isinstance(decision, dict):
+            continue
+        path = str(decision.get("path") or "").strip()
+        status = str(decision.get("status") or "").strip()
+        if not path:
+            continue
+        if status == "denied":
+            if path in paths:
+                paths.remove(path)
+            continue
+        if status != "approved":
+            continue
+        decided = parse_utc(decision.get("createdAt") or record.get("createdAt"))
+        if decided is None or decided.timestamp() < cutoff:
+            continue
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def approval_continuation_message(store: ContextStore, branch_id: str, approval_ids: list[str]) -> str:
+    """The turn text for carrying on after approvals.
+
+    The old continuation replayed the original request word for word, so the
+    agent read it as the user asking again — once per Approve click.
+    """
+    requests = [r for r in (find_approval_request(store, branch_id, i) for i in approval_ids) if r]
+    original = next((str(r.get("userMessage") or "").strip() for r in requests if r.get("userMessage")), "")
+    lines = ["The user approved these outside-workspace writes you asked for:"]
+    for request in requests:
+        lines.append(f"- {request.get('operation') or 'write-outside-workspace'} `{request.get('path') or ''}`")
+    lines += [
+        "",
+        "Carry out what these approvals cover for the earlier request quoted below.",
+        "Check what already exists first: an earlier turn may have done part of it.",
+        "Later messages in this branch's history outrank the quoted request.",
+        "For anything that still needs approval, ask again with approvalRequests.",
+    ]
+    if original:
+        lines += ["", "<earlier_request>", original, "</earlier_request>"]
+    return "\n".join(lines)
+
+
+def start_approval_continuation(
+    jobs: "JobStore",
+    root: Path,
+    store: ContextStore,
+    branch_id: str,
+    approval_ids: list[str],
+    *,
+    settle_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Carry on after approvals as an ordinary tracked turn on the branch.
+
+    A tracked job shows the branch as busy, lines up messages typed meanwhile in
+    the queue, and gathers further Approve clicks made while it settles.
+    """
+    settle = APPROVAL_SETTLE_SECONDS if settle_seconds is None else settle_seconds
+    provider = branch_provider_authority(root, branch_id, None)
+    if provider == "codex-worker":
+        provider = "codex"
+
+    def work(progress: ProgressCallback) -> dict[str, Any]:
+        if settle > 0:
+            emit_progress(progress, "승인 모으는 중")
+            time.sleep(settle)
+        ids = list(dict.fromkeys([*approval_ids, *jobs.claim_waiting_approvals(root, branch_id)]))
+        return run_chat_turn(
+            root,
+            store,
+            branch_id,
+            approval_continuation_message(store, branch_id, ids),
+            provider=provider,
+            record_user=False,
+            progress=progress,
+        )
+
+    return jobs.create("chat", work, root=root, branch=branch_id, mode="chat")
+
+
 def external_writable_dirs(root: Path, paths: Iterable[str | Path]) -> list[Path]:
     dirs: list[Path] = []
     for value in paths:
@@ -11089,6 +11186,8 @@ def run_chat_turn(
     store.auto_ingest_branch_sources(branch_id)
     store.maybe_compact_history(branch_id)
     normalized_resources = normalize_branch_resource_paths(store, branch_id, resource_paths)
+    if approved_external_paths is None:
+        approved_external_paths = granted_external_paths(store, branch_id)
     if record_user:
         emit_progress(progress, "Recording user message")
         # Record the mode so a resend (e.g. after a stop) reuses "send", not info.
@@ -12220,7 +12319,14 @@ def run_approval_decision(
     branch_id: str,
     approval_id: str,
     status: str,
+    jobs: "JobStore | None" = None,
 ) -> dict[str, Any]:
+    """Record the user's decision, and on approval carry the turn on.
+
+    With a job store (the server) the continuation is a tracked background turn:
+    it is deferred while the branch is busy and started when that turn ends.
+    Without one (tests, scripts) it runs here.
+    """
     status = status.strip().lower()
     if status not in APPROVAL_STATUSES:
         raise ValueError("approval status must be approved or denied")
@@ -12260,17 +12366,25 @@ def run_approval_decision(
         payload["turnCommit"] = turn_commit
         return payload
 
-    user_message = str(request.get("userMessage") or "").strip()
-    if not user_message:
-        raise ValueError("approval request is missing the original user message")
+    if jobs is not None:
+        if branch_is_busy(jobs, root, branch_id):
+            jobs.add_waiting_approval(root, branch_id, approval_id)
+            payload = branch_payload(store, branch_id)
+            payload["approvalContinuation"] = "waiting"
+            return payload
+        job = start_approval_continuation(jobs, root, store, branch_id, [approval_id])
+        payload = branch_payload(store, branch_id)
+        payload["approvalContinuation"] = "started"
+        payload["job"] = job
+        return payload
+    provider = branch_provider_authority(root, branch_id, None)
     return run_chat_turn(
         root,
         store,
         branch_id,
-        user_message,
-        provider=str(read_llm_config(root).get("provider") or "codex"),
+        approval_continuation_message(store, branch_id, [approval_id]),
+        provider="codex" if provider == "codex-worker" else provider,
         record_user=False,
-        approved_external_paths=[path],
         progress=None,
     )
 
@@ -15172,6 +15286,9 @@ def start_chat_job(
         )
 
     def work(progress: ProgressCallback) -> dict[str, Any]:
+        # This turn already carries every grant on the branch, so approvals that
+        # were waiting for a free branch are answered by it.
+        jobs.claim_waiting_approvals(root, branch_id)
         return run_chat_turn(
             root,
             store,
@@ -15217,6 +15334,43 @@ def dispatch_queued_message(jobs: "JobStore", job: dict[str, Any]) -> dict[str, 
         raise
 
 
+def branch_is_busy(jobs: "JobStore", root: Path, branch_id: str) -> bool:
+    """A turn is running on the branch. A BTW aside does not count; it records nothing."""
+    return any(
+        str(j.get("branch") or "") == branch_id and str(j.get("mode") or "") != "btw"
+        for j in jobs.running_jobs(root)
+    )
+
+
+def dispatch_waiting_approvals(jobs: "JobStore", job: dict[str, Any]) -> dict[str, Any] | None:
+    """After a turn finishes, carry on with approvals clicked while it ran."""
+    branch_id = str(job.get("branch") or "")
+    project_path = str(job.get("projectPath") or "")
+    if not branch_id or not project_path or str(job.get("mode") or "") == "btw":
+        return None
+    root = Path(project_path).expanduser().resolve()
+    if branch_is_busy(jobs, root, branch_id):
+        return None
+    ids = jobs.claim_waiting_approvals(root, branch_id)
+    if not ids:
+        return None
+    try:
+        return start_approval_continuation(jobs, root, ContextStore(root), branch_id, ids, settle_seconds=0)
+    except BaseException:
+        for approval_id in ids:
+            jobs.add_waiting_approval(root, branch_id, approval_id)
+        raise
+
+
+def dispatch_after_job(jobs: "JobStore", job: dict[str, Any]) -> dict[str, Any] | None:
+    """The next thing a finished turn hands its branch: a queued message, else waiting approvals.
+
+    A queued message goes first; its turn carries every grant and takes the
+    waiting approvals with it.
+    """
+    return dispatch_queued_message(jobs, job) or dispatch_waiting_approvals(jobs, job)
+
+
 class JobStore:
     def __init__(self, project_state: ProjectState, prefer_worker: bool = False) -> None:
         self._project_state = project_state
@@ -15224,6 +15378,7 @@ class JobStore:
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._workers: dict[str, dict[str, Any]] = {}
+        self._waiting_approvals: dict[tuple[str, str], list[str]] = {}
         #: Called with the job after a turn finishes cleanly; the server uses it
         #: to send the next queued message (see dispatch_queued_message).
         self.on_job_done: Callable[[dict[str, Any]], None] | None = None
@@ -15293,6 +15448,21 @@ class JobStore:
                     self._write_queue_locked(root, data)
                     return taken
         return None
+
+    # -- approvals waiting for a free branch -----------------------------------
+    # An Approve clicked while the branch is busy is not run as a second turn
+    # beside the first (that is how one request got answered nine times). It
+    # waits here and is carried on when the branch frees up.
+
+    def add_waiting_approval(self, root: Path, branch: str, approval_id: str) -> None:
+        with self._lock:
+            waiting = self._waiting_approvals.setdefault((str(root.resolve()), branch), [])
+            if approval_id not in waiting:
+                waiting.append(approval_id)
+
+    def claim_waiting_approvals(self, root: Path, branch: str) -> list[str]:
+        with self._lock:
+            return self._waiting_approvals.pop((str(root.resolve()), branch), [])
 
     def requeue_message(self, root: Path, branch: str, item: dict[str, Any]) -> None:
         """Put a taken message back at the front (its send did not go through)."""
@@ -15767,7 +15937,7 @@ def make_handler(
         active_root = None
     registry = project_registry or ServerProjectRegistry(active_root)
     jobs = JobStore(project_state, prefer_worker=prefer_worker)
-    jobs.on_job_done = lambda job: dispatch_queued_message(jobs, job)
+    jobs.on_job_done = lambda job: dispatch_after_job(jobs, job)
     worker_token = worker_token or os.environ.get("CTXGIT_WORKER_TOKEN", "")
     auth_store = AuthStore(auth_root or active_root or TOOL_REPO_ROOT)
 
@@ -18203,7 +18373,7 @@ def make_handler(
                     self.send_json({"error": "approval_required"}, status=400)
                     return
                 try:
-                    self.send_json(run_approval_decision(root, store, branch_id, approval_id, decision))
+                    self.send_json(run_approval_decision(root, store, branch_id, approval_id, decision, jobs=jobs))
                 except ChatTimeoutError as exc:
                     self.send_json({"error": "timeout", "message": str(exc)}, status=504)
                 except (RuntimeError, ValueError) as exc:

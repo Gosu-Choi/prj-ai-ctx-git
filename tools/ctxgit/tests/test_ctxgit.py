@@ -6372,6 +6372,142 @@ class PointerAnswerTest(unittest.TestCase):
         self.assertEqual(source.count("it must carry the answer itself"), 3)
 
 
+class ApprovalContinuationTest(unittest.TestCase):
+    """Approve/Deny on a branch: one tracked turn, grants that last, nothing replayed.
+
+    12-18 incident: six Approve clicks each ran their own untracked turn at the
+    same time, every one replaying the original request as if the user had said
+    it again. The branch never looked busy, so the user's next message ran beside
+    them, and nine answers came back for one request.
+    """
+
+    def _setup(self, tmp: str):
+        base = Path(tmp).resolve()
+        root = base / "workspace"
+        root.mkdir()
+        store = ctxgit.ContextStore(root)
+        store.init(create_initial_branch=False)
+        store.create_branch("b1")
+        jobs = ctxgit.JobStore(ctxgit.ProjectState(root))
+        targets = [base / "outside-a.txt", base / "outside-b.txt"]
+        store.append_history("b1", "user", "옮겨 줘")
+        requests = ctxgit.normalize_approval_requests(
+            root, "b1", "옮겨 줘",
+            [{"path": str(t), "operation": "create-file", "reason": "x"} for t in targets],
+        )
+        store.append_history("b1", "assistant", "승인해 주세요.", extra={"approvalRequests": requests})
+        return root, store, jobs, [r["id"] for r in requests], [str(t.resolve()) for t in targets]
+
+    def _wait(self, predicate, seconds: float = 5.0) -> None:
+        deadline = time.monotonic() + seconds
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def test_an_approval_reaches_later_turns_until_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, store, _jobs, ids, paths = self._setup(tmp)
+            store.append_history("b1", "system", "approved", extra={"approvalDecision": {
+                "id": ids[0], "status": "approved", "path": paths[0], "operation": "create-file",
+                "createdAt": ctxgit.utc_now()}})
+            self.assertEqual(ctxgit.granted_external_paths(store, "b1"), [paths[0]])
+            seen = []
+            original = ctxgit.call_provider_chat
+            try:
+                ctxgit.call_provider_chat = lambda *a, **k: seen.append(k.get("approved_external_paths")) or {
+                    "assistant": "ok", "artifacts": [], "approvalRequests": []}
+                ctxgit.run_chat_turn(root, store, "b1", "다 해 줘", provider="claude")
+            finally:
+                ctxgit.call_provider_chat = original
+            self.assertEqual(seen, [[paths[0]]])
+            store.append_history("b1", "system", "denied", extra={"approvalDecision": {
+                "id": "later", "status": "denied", "path": paths[0], "operation": "create-file",
+                "createdAt": ctxgit.utc_now()}})
+            self.assertEqual(ctxgit.granted_external_paths(store, "b1"), [])
+
+    def test_an_old_approval_lapses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, store, _jobs, ids, paths = self._setup(tmp)
+            store.append_history("b1", "system", "approved", extra={"approvalDecision": {
+                "id": ids[0], "status": "approved", "path": paths[0], "operation": "create-file",
+                "createdAt": "2020-01-01T00:00:00Z"}})
+            self.assertEqual(ctxgit.granted_external_paths(store, "b1"), [])
+
+    def test_approvals_clicked_in_a_row_become_one_tracked_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, store, jobs, ids, paths = self._setup(tmp)
+            turns = []
+            original_turn = ctxgit.run_chat_turn
+            original_settle = ctxgit.APPROVAL_SETTLE_SECONDS
+
+            def fake_turn(root_, store_, branch_id, text, **kwargs):
+                turns.append((text, kwargs.get("record_user"), ctxgit.granted_external_paths(store_, branch_id)))
+                return {"assistant": "ok"}
+
+            ctxgit.run_chat_turn = fake_turn
+            ctxgit.APPROVAL_SETTLE_SECONDS = 0.3
+            jobs.on_job_done = lambda job: ctxgit.dispatch_after_job(jobs, job)
+            try:
+                first = ctxgit.run_approval_decision(root, store, "b1", ids[0], "approved", jobs=jobs)
+                second = ctxgit.run_approval_decision(root, store, "b1", ids[1], "approved", jobs=jobs)
+                self._wait(lambda: not jobs.running_jobs(root) and turns)
+                time.sleep(0.2)
+            finally:
+                ctxgit.run_chat_turn = original_turn
+                ctxgit.APPROVAL_SETTLE_SECONDS = original_settle
+            # The first click starts a turn the page can follow; the second waits for it.
+            self.assertEqual(first["approvalContinuation"], "started")
+            self.assertTrue(first["job"]["id"])
+            self.assertEqual(second["approvalContinuation"], "waiting")
+            self.assertNotIn("job", second)
+            # One turn, carrying both grants, not recorded as a user message.
+            self.assertEqual(len(turns), 1)
+            text, record_user, granted = turns[0]
+            self.assertFalse(record_user)
+            self.assertEqual(sorted(granted), sorted(paths))
+            # It says what was approved instead of replaying the request as new.
+            self.assertIn("approved", text)
+            self.assertIn(paths[0], text)
+            self.assertIn(paths[1], text)
+            self.assertIn("<earlier_request>\n옮겨 줘\n</earlier_request>", text)
+            self.assertEqual(ctxgit.approval_statuses(store, "b1"), {ids[0]: "approved", ids[1]: "approved"})
+
+    def test_an_approval_during_a_turn_waits_and_then_runs_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, store, jobs, ids, _paths = self._setup(tmp)
+            turns = []
+            release = threading.Event()
+            original_turn = ctxgit.run_chat_turn
+
+            def fake_turn(root_, store_, branch_id, text, **kwargs):
+                turns.append(text)
+                return {"assistant": "ok"}
+
+            ctxgit.run_chat_turn = fake_turn
+            jobs.on_job_done = lambda job: ctxgit.dispatch_after_job(jobs, job)
+            try:
+                jobs.create("chat", lambda progress: release.wait(5) and {"assistant": "busy"},
+                            root=root, branch="b1", mode="chat")
+                payload = ctxgit.run_approval_decision(root, store, "b1", ids[0], "approved", jobs=jobs)
+                time.sleep(0.1)
+                self.assertEqual(payload["approvalContinuation"], "waiting")
+                self.assertEqual(turns, [])
+                release.set()
+                self._wait(lambda: turns and not jobs.running_jobs(root))
+            finally:
+                ctxgit.run_chat_turn = original_turn
+            self.assertEqual(len(turns), 1)
+            self.assertIn("approved", turns[0])
+
+    def test_a_deny_records_and_starts_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, store, jobs, ids, _paths = self._setup(tmp)
+            payload = ctxgit.run_approval_decision(root, store, "b1", ids[0], "denied", jobs=jobs)
+            self.assertNotIn("job", payload)
+            self.assertEqual(jobs.running_jobs(root), [])
+            self.assertEqual(payload["approvalStatuses"], {ids[0]: "denied"})
+            self.assertIn("denied", payload["history"][-1]["text"])
+
+
 class QueuedMessageTest(unittest.TestCase):
     """A message typed while a turn runs waits, then goes out as a Send."""
 

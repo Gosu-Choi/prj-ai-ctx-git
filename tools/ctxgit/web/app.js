@@ -3855,6 +3855,10 @@ async function startTrackedJob(endpoint, body, { branch, mode, title }) {
     method: "POST",
     body: JSON.stringify(body),
   });
+  return followStartedJob(started, { branch, mode, title });
+}
+
+function followStartedJob(started, { branch, mode, title }) {
   const remembered = rememberJob(started, { branch, mode });
   if (activeChatKey() === branch) {
     showProgress(title);
@@ -4804,17 +4808,24 @@ async function decideApproval(button) {
   ) {
     return;
   }
+  const branch = state.activeBranch;
   button.disabled = true;
   try {
+    // The server records the decision and answers at once. On approval the
+    // follow-up runs as an ordinary tracked turn (or waits for the running one),
+    // so the branch shows as busy and anything typed meanwhile is queued.
     const payload = await api("/api/approval", {
       method: "POST",
       body: JSON.stringify({
-        branch: state.activeBranch,
+        branch,
         approvalId,
         decision,
       }),
     });
-    renderBranch(payload);
+    if (activeChatKey() === branch) renderBranch(payload);
+    if (payload.job?.id) {
+      followStartedJob(payload.job, { branch, mode: "chat", title: "승인한 작업 이어 가는 중" });
+    }
     renderGit(await api("/api/git/status"));
     renderProvider(await api("/api/provider/status"));
   } catch (error) {
