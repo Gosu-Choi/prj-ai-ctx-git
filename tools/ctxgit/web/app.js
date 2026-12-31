@@ -7420,16 +7420,56 @@ function engageActiveChat() {
 els.messageInput.addEventListener("focus", engageActiveChat);
 els.messageInput.addEventListener("pointerdown", engageActiveChat);
 
+// Option+Enter (Alt+Enter) while an IME is still composing. See the keydown
+// handler: the keystroke is ours from the first event to the send.
+let quickEnterPending = false;
+
 els.messageInput.addEventListener("keydown", async (event) => {
+  // During composition Windows reports the key as "Process"; the physical key is
+  // still Enter.
+  const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+  if (isEnter && quickEnterPending) {
+    // The IME's own follow-up Enter for the keystroke we are already handling.
+    event.preventDefault();
+    return;
+  }
+  if (isEnter && event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    // Option+Enter is Quick chat, whatever the text box or the IME would do with
+    // it. Left alone, macOS treats it as "insert a line break", and with Korean
+    // still composing that committed the last word again on every press — the
+    // box filled with repeats and nothing was sent. So the default never runs,
+    // and what goes out is the text as it stood when the key was pressed.
+    event.preventDefault();
+    if (!event.isComposing) {
+      await sendComposerMessage({ mode: "quick-chat", runningAction: "interrupt" });
+      return;
+    }
+    quickEnterPending = true;
+    const typed = els.messageInput.value;
+    // Let the IME finish its commit first, then put the box back to what was
+    // typed, so nothing the commit added (a repeat, a line break) is sent.
+    setTimeout(async () => {
+      try {
+        els.messageInput.blur();
+        els.messageInput.value = typed;
+        saveActiveDraft();
+        resizeMessageInput();
+        els.messageInput.focus();
+        await sendComposerMessage({ mode: "quick-chat", runningAction: "interrupt" });
+      } finally {
+        quickEnterPending = false;
+      }
+    }, 80);
+    return;
+  }
   // Shift+Enter is a newline, and isComposing means an IME is still assembling the
   // character — pressing Enter to commit Korean must not send the message.
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   event.preventDefault();
   // Enter asks; Cmd/Ctrl+Enter does. Asking is the cheaper, more common move, so
   // it keeps the bare key, and the one that edits the project takes the modifier.
-  // Option+Enter (Alt+Enter on Windows) asks quickly: no reading around, web
-  // search only when needed.
-  const mode = event.metaKey || event.ctrlKey ? "chat" : event.altKey ? "quick-chat" : "info-chat";
+  // Option+Enter (Alt+Enter on Windows) is Quick chat, handled above.
+  const mode = event.metaKey || event.ctrlKey ? "chat" : "info-chat";
   await sendComposerMessage({ mode, runningAction: "interrupt" });
 });
 
