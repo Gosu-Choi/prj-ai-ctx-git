@@ -2895,6 +2895,69 @@ class CtxgitTest(unittest.TestCase):
         self.assertEqual(ctxgit.guiding_system_directive(""), "")
         self.assertEqual(ctxgit.guiding_enforcement_parts("(none)"), [])
 
+    def test_quick_chat_prompt_answers_without_exploring(self) -> None:
+        """Quick chat gets the same context as info chat, minus the invitation to
+        go and read the project."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ctxgit.ContextStore(root)
+            store.init()
+            store.create_branch("AItrust")
+            store.append_history("AItrust", "user", "EARLIER_QUESTION")
+
+            info = ctxgit.build_history_chat_prompt(store, "AItrust", "What now?")
+            quick = ctxgit.build_history_chat_prompt(store, "AItrust", "What now?", quick=True)
+
+            self.assertIn("info-chat mode", info)
+            self.assertIn("You may read additional project files", info)
+            self.assertIn("quick-chat mode", quick)
+            self.assertNotIn("You may read additional project files", quick)
+            self.assertIn("EARLIER_QUESTION", quick)
+            self.assertEqual(
+                info[info.index("Branch: AItrust"):], quick[quick.index("Branch: AItrust"):]
+            )
+
+    def test_quick_chat_claude_turn_has_web_search_as_its_only_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ctxgit.ContextStore(root)
+            store.init()
+            store.create_branch("AItrust")
+
+            commands: list[list[str]] = []
+            originals = (
+                ctxgit.claude_login_status, ctxgit.resolve_claude_command, ctxgit.subprocess.run,
+            )
+
+            def fake_run(command, **_kwargs):
+                commands.append(list(command))
+                result = {"type": "result", "structured_output": {"assistant": "ok", "artifacts": []}}
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result), stderr="")
+
+            try:
+                ctxgit.claude_login_status = lambda _root: {"ok": True, "message": ""}
+                ctxgit.resolve_claude_command = lambda _root: ["claude"]
+                ctxgit.subprocess.run = fake_run
+                ctxgit.call_claude_history_chat(root, store, "AItrust", "Hi.", quick=True)
+                ctxgit.call_claude_history_chat(root, store, "AItrust", "Hi.")
+            finally:
+                (
+                    ctxgit.claude_login_status, ctxgit.resolve_claude_command, ctxgit.subprocess.run,
+                ) = originals
+
+            quick, info = commands
+            self.assertEqual(quick[quick.index("--tools") + 1], "WebSearch,WebFetch")
+            self.assertEqual(quick[quick.index("--allowedTools") + 1], "WebSearch,WebFetch")
+            self.assertIn("--strict-mcp-config", quick)
+            self.assertNotIn("--mcp-config", quick)
+            self.assertNotIn("--chrome", quick)
+            # Info chat keeps its file tools and is not narrowed by `--tools`.
+            self.assertNotIn("--tools", info)
+            self.assertNotIn("--strict-mcp-config", info)
+            self.assertIn("Read", info[info.index("--allowedTools") + 1])
+            # Same model either way: quick is about tools, not a cheaper model.
+            self.assertEqual(quick[quick.index("--model") + 1], info[info.index("--model") + 1])
+
     def test_history_compaction_prompt_carries_guiding(self) -> None:
         """A compaction outlives the turn that wrote it and is re-injected into
         every later prompt, so one written without guiding contradicts it forever."""

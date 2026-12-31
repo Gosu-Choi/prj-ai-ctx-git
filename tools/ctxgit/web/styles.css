@@ -4283,3 +4283,32 @@ button.section-toggle[aria-expanded="false"] .section-toggle-caret {
 .app-frame-branch { color: #64748b; }
 .app-frame-open { margin-left: auto; color: #0369a1; text-decoration: none; }
 .app-frame { flex: 1; width: 100%; min-height: 70vh; border: 0; background: #f8fafc; }
+
+/* Composer: Send / Quick / Info chat share the width the two buttons had (90 +
+   8 + 120), split three ways, so the text box keeps its size. */
+.composer.three-actions:not(.boss-mode) {
+  grid-template-columns: minmax(0, 1fr) repeat(3, calc((218px - 16px) / 3));
+}
+
+.composer.three-actions:not(.boss-mode) #sendButton,
+.composer.three-actions:not(.boss-mode) #quickChatButton,
+.composer.three-actions:not(.boss-mode) #historyChatButton {
+  min-width: 0;
+  padding-inline: 2px;
+}
+
+/* No Quick button (a turn is running, or the branch is archived): Info chat
+   takes both of the right-hand thirds. */
+.composer.three-actions:not(.boss-mode) #historyChatButton.wide {
+  grid-column: span 2;
+}
+
+@media (max-width: 820px) {
+  .composer.three-actions:not(.boss-mode) {
+    grid-template-columns: 1fr;
+  }
+
+  .composer.three-actions:not(.boss-mode) #historyChatButton.wide {
+    grid-column: auto;
+  }
+}

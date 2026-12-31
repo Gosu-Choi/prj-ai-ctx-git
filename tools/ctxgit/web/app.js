@@ -296,6 +296,7 @@ const els = {
   contextResetButton: document.querySelector("#contextResetButton"),
   contextBranchButton: document.querySelector("#contextBranchButton"),
   historyChatButton: document.querySelector("#historyChatButton"),
+  quickChatButton: document.querySelector("#quickChatButton"),
   modelPanel: document.querySelector("#modelPanel"),
   modelPanelToggle: document.querySelector("#modelPanelToggle"),
   branchProviderSummary: document.querySelector("#branchProviderSummary"),
@@ -3762,6 +3763,7 @@ function updateComposerState() {
     els.composer.classList.remove("context-mode");
     els.contextResetButton.hidden = true;
     els.historyChatButton.hidden = true;
+    els.quickChatButton.hidden = true;
     els.teamButton.hidden = true;
     els.btwPanelToggle.hidden = true;
     els.sendButton.disabled = false;
@@ -3775,6 +3777,14 @@ function updateComposerState() {
   els.sendButton.disabled = disabled;
   els.contextResetButton.disabled = !contextMode || !activeKey || Boolean(running) || Boolean(startingMode);
   els.historyChatButton.disabled = disabled;
+  // Quick shares the width Send and Info chat always had, split three ways. It
+  // only starts a turn, so while one runs (or nothing can be sent) it steps aside
+  // and Info chat takes its place back, keeping the Change / Stop label readable.
+  const quickShown = !contextMode && !archived && !running;
+  els.quickChatButton.hidden = !quickShown;
+  els.quickChatButton.disabled = disabled;
+  els.composer.classList.toggle("three-actions", !contextMode);
+  els.historyChatButton.classList.toggle("wide", !contextMode && !quickShown);
   els.sequenceRoomUpdateButton.disabled = disabled || Boolean(running);
   const busyMode = running?.mode || startingMode;
   const isSequenceRoom = state.payload?.meta?.kind === "sequence-room";
@@ -7208,7 +7218,10 @@ async function sendComposerMessage({ mode, runningAction = "stop", stopWhenEmpty
   if (state.btwVisible) renderBtwPanel();
   const isChat = mode === "chat";
   const isResearch = mode === "research";
-  const isInfoChat = mode === "info-chat";
+  // Quick chat is an info-chat turn with web search as its only tool. It runs,
+  // queues and is recorded as info chat; only the request says it is quick.
+  const isQuickChat = mode === "quick-chat";
+  const isInfoChat = mode === "info-chat" || isQuickChat;
   const isTeam = mode === "team";
   if (state.startingBranches[branch]) {
     window.alert(
@@ -7326,8 +7339,8 @@ async function sendComposerMessage({ mode, runningAction = "stop", stopWhenEmpty
       }
       await startTrackedJob(
         "/api/info-chat/start",
-        { branch, text, provider, resources: turnResourcePaths },
-        { branch, mode: "info-chat", title: "정보 챗 시작 중" },
+        { branch, text, provider, resources: turnResourcePaths, ...(isQuickChat ? { quick: true } : {}) },
+        { branch, mode: "info-chat", title: isQuickChat ? "퀵 챗 시작 중" : "정보 챗 시작 중" },
       );
       clearDraft(branch);
       return;
@@ -7414,7 +7427,9 @@ els.messageInput.addEventListener("keydown", async (event) => {
   event.preventDefault();
   // Enter asks; Cmd/Ctrl+Enter does. Asking is the cheaper, more common move, so
   // it keeps the bare key, and the one that edits the project takes the modifier.
-  const mode = event.metaKey || event.ctrlKey ? "chat" : "info-chat";
+  // Option+Enter (Alt+Enter on Windows) asks quickly: no reading around, web
+  // search only when needed.
+  const mode = event.metaKey || event.ctrlKey ? "chat" : event.altKey ? "quick-chat" : "info-chat";
   await sendComposerMessage({ mode, runningAction: "interrupt" });
 });
 
@@ -7759,6 +7774,10 @@ els.historyChatButton.addEventListener("click", async () => {
     return;
   }
   await sendComposerMessage({ mode: "info-chat", runningAction: "stop" });
+});
+
+els.quickChatButton.addEventListener("click", async () => {
+  await sendComposerMessage({ mode: "quick-chat", runningAction: "stop" });
 });
 
 els.teamButton.addEventListener("click", async () => {

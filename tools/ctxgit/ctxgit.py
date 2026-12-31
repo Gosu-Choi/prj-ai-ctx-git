@@ -8116,12 +8116,59 @@ def running_turn_parts(running: str) -> list[str]:
     ]
 
 
+INFO_CHAT_PROMPT_HEAD = [
+    "You are answering in ctxgit info-chat mode.",
+    "",
+    "This is an information-sharing conversation mode, not an agent-editing mode.",
+    "Use only these information sources:",
+    "1. Project memory/instructions and guiding knowledge supplied below.",
+    "2. Branch context and conversation history supplied below.",
+    "3. Branch resources and current turn attachments supplied below.",
+    "4. Live web search, only when it is useful for the user's question.",
+    "",
+    "You may read additional project files when needed, including source, research,",
+    "artifact, resource, archive, and branch context files inside the opened project.",
+    "Do not edit files. Do not create artifacts. Answer directly, without padding.",
+    "If the history is insufficient, say what is missing instead of guessing.",
+    "Reply in the user's language unless the user asks otherwise.",
+    "When the user refers to photos or files they just sent, use the current turn",
+    "attachments section as the authoritative list of those files and paths.",
+]
+
+#: Quick chat is info chat without the looking-around: the same context is
+#: supplied, but the turn has no file tools and no integrations, only web search
+#: (see `quick` in call_claude_prompt). The wording has to say so, because the
+#: info-chat opening invites the model to go and read the project first, and that
+#: reading is where an info-chat turn's time goes.
+QUICK_CHAT_PROMPT_HEAD = [
+    "You are answering in ctxgit quick-chat mode.",
+    "",
+    "This is a fast conversation mode. Answer at once, from what is supplied below",
+    "and from what you already know. Most questions need nothing else.",
+    "You cannot open project files or use integrations in this mode, so do not try,",
+    "and do not plan work around reading them.",
+    "Search the web only when the question depends on current or outside facts you",
+    "cannot answer reliably without it, and then with as few searches as possible.",
+    "If a proper answer needs something that is not below, give the best answer you",
+    "can from what is here and say in one sentence what Info chat would have to read.",
+    "Do not edit files. Do not create artifacts. Answer directly, without padding.",
+    "Reply in the user's language unless the user asks otherwise.",
+    "When the user refers to photos or files they just sent, the current turn",
+    "attachments section lists them; you can see their names and paths, not their",
+    "contents.",
+]
+
+
 def build_history_chat_prompt(
     store: ContextStore,
     branch_id: str,
     user_message: str,
     resource_paths: list[str] | None = None,
+    quick: bool = False,
 ) -> str:
+    """The info-chat prompt. `quick` swaps the opening for the quick-chat one:
+    same supplied context, but the turn answers from it at once instead of going
+    to read the project (see QUICK_CHAT_PROMPT_HEAD)."""
     codex_config = active_llm_provider_config(store.root)
     budget = coerce_positive_int(
         codex_config.get("infoChatBudgetCharacters") or codex_config.get("historyOnlyBudgetCharacters"),
@@ -8156,22 +8203,7 @@ def build_history_chat_prompt(
         history_lines.insert(0, f"- [ctxgit replaced {compacted_count} older raw history records with summaries below]")
     archive_references = archive_reference_section(store, branch_id)
     parts = [
-        "You are answering in ctxgit info-chat mode.",
-        "",
-        "This is an information-sharing conversation mode, not an agent-editing mode.",
-        "Use only these information sources:",
-        "1. Project memory/instructions and guiding knowledge supplied below.",
-        "2. Branch context and conversation history supplied below.",
-        "3. Branch resources and current turn attachments supplied below.",
-        "4. Live web search, only when it is useful for the user's question.",
-        "",
-        "You may read additional project files when needed, including source, research,",
-        "artifact, resource, archive, and branch context files inside the opened project.",
-        "Do not edit files. Do not create artifacts. Answer directly, without padding.",
-        "If the history is insufficient, say what is missing instead of guessing.",
-        "Reply in the user's language unless the user asks otherwise.",
-        "When the user refers to photos or files they just sent, use the current turn",
-        "attachments section as the authoritative list of those files and paths.",
+        *(QUICK_CHAT_PROMPT_HEAD if quick else INFO_CHAT_PROMPT_HEAD),
         "",
         f"Branch: {branch_id}",
         "",
@@ -9881,7 +9913,12 @@ def call_codex_history_chat(
     resource_paths: list[str] | None = None,
     progress: ProgressCallback | None = None,
     output_schema: dict[str, Any] | None = None,
+    quick: bool = False,
 ) -> dict[str, Any]:
+    """`quick` is the quick-chat turn. Codex has no switch that takes its shell
+    away, so here it is the prompt that keeps the turn from exploring; the
+    extension MCP servers are left out of the exec path, which is the part that
+    can be withheld."""
     emit_progress(progress, "Checking Codex login")
     status = codex_login_status(root)
     if not status["ok"]:
@@ -9890,7 +9927,9 @@ def call_codex_history_chat(
     codex_config = llm.get("codex") if isinstance(llm.get("codex"), dict) else {}
     timeout_seconds = coerce_positive_int(codex_config.get("timeoutSeconds"), 900)
     emit_progress(progress, "Building context prompt")
-    prompt = build_history_chat_prompt(store, branch_id, user_message, resource_paths=resource_paths)
+    prompt = build_history_chat_prompt(
+        store, branch_id, user_message, resource_paths=resource_paths, quick=quick,
+    )
     live_progress = codex_steerable_progress(progress)
     if live_progress and not codex_app_server_supported(root):
         live_progress = None
@@ -9919,7 +9958,8 @@ def call_codex_history_chat(
         output_path = tmp_path / "last-message.txt"
         write_text(schema_path, json.dumps(output_schema or chat_output_schema(), indent=2))
         cmd = resolve_codex_command(root)
-        apply_codex_extension_mcps(cmd, root)
+        if not quick:
+            apply_codex_extension_mcps(cmd, root)
         apply_codex_session_config(
             cmd,
             root,
@@ -10414,9 +10454,15 @@ def call_claude_prompt(
     system_extra: str = "",
     model_override: str = "",
     session: tuple[str, str] | None = None,
+    quick: bool = False,
 ) -> dict[str, Any]:
     """`session` is (session_id, "new"|"resume") when the caller wants this turn to
-    join a branch's running session instead of starting from nothing."""
+    join a branch's running session instead of starting from nothing.
+
+    `quick` is the quick-chat tool set: web search and nothing else. No file
+    tools, no extensions, no MCP server of any kind, no browser, no subagents —
+    the turn has nothing to explore with, and no server to wait for at startup.
+    """
     emit_progress(progress, "Checking Claude Code login")
     status = claude_login_status(root)
     if not status["ok"]:
@@ -10424,7 +10470,8 @@ def call_claude_prompt(
     config = read_llm_config(root).get("claude", {})
     timeout_seconds = coerce_positive_int(config.get("timeoutSeconds"), 900)
     schema = output_schema or chat_output_schema()
-    subagents_enabled = orchestration_mode(root, "claude") == "omc"
+    subagents_enabled = not quick and orchestration_mode(root, "claude") == "omc"
+    quick_tools = "WebSearch,WebFetch" if config.get("webSearch") is not False else ""
     tools = claude_tools(
         writable=writable,
         web_search=config.get("webSearch") is not False,
@@ -10437,17 +10484,19 @@ def call_claude_prompt(
     )
     # Every active extension is a stdio MCP server ctxgit spawns; allow-list its
     # tools and hint the agent about it.
-    active_exts = active_extensions()
-    allowed_names = active_extension_mcp_tool_names()
+    active_exts = [] if quick else active_extensions()
+    allowed_names = [] if quick else active_extension_mcp_tool_names()
     allowed_tools = ",".join([tools, *allowed_names]) if allowed_names else tools
-    if claude_chrome_enabled(config, writable=writable):
+    if quick:
+        allowed_tools = quick_tools
+    elif claude_chrome_enabled(config, writable=writable):
         # Under the auto permission mode an unlisted MCP tool waits on a prompt
         # nobody can answer; naming the server allows all of its tools.
         allowed_tools += ",mcp__claude-in-chrome"
     system_prompt = (
         ctxgit_runtime_directive(writable=writable) + RECORD_VOICE_SYSTEM_DIRECTIVE
     )
-    chrome = claude_chrome_enabled(config, writable=writable)
+    chrome = not quick and claude_chrome_enabled(config, writable=writable)
     if writable:
         system_prompt += TURN_PACING_DIRECTIVE
     if chrome:
@@ -10490,9 +10539,15 @@ def call_claude_prompt(
             command.extend([
                 "--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":")),
             ])
-        mcp_servers = active_extension_mcp_config()
+        mcp_servers = {} if quick else active_extension_mcp_config()
         if mcp_servers:
             command.extend(["--mcp-config", json.dumps({"mcpServers": mcp_servers})])
+        if quick:
+            # `--tools` is the built-in allowlist, and unlike the denylist below it
+            # also drops MCP tools — unwanted everywhere else, wanted here.
+            # `--strict-mcp-config` with no config keeps the user's own servers
+            # from being started just to go unused.
+            command.extend(["--tools", quick_tools, "--strict-mcp-config"])
         if session:
             session_id, session_mode = session
             # Resuming keeps the branch's context inside the session, so the turn
@@ -10504,14 +10559,12 @@ def call_claude_prompt(
             command.append("--chrome")
         if autocompact_tokens:
             command.extend(["--autocompact", str(autocompact_tokens)])
-        command.extend([
-            "--permission-mode", claude_permission_mode(config, writable=writable),
-            "--allowedTools", allowed_tools,
-            "--append-system-prompt",
-            system_prompt,
-        ])
+        command.extend(["--permission-mode", claude_permission_mode(config, writable=writable)])
+        if allowed_tools:
+            command.extend(["--allowedTools", allowed_tools])
+        command.extend(["--append-system-prompt", system_prompt])
         # Denylist (not `--tools`) so remote MCP tools (Gmail/Drive) survive.
-        if disallowed_tools:
+        if disallowed_tools and not quick:
             command.extend(["--disallowedTools", disallowed_tools])
         if subagents_enabled:
             command.extend([
@@ -11125,12 +11178,16 @@ def call_claude_history_chat(
     resource_paths: list[str] | None = None,
     progress: ProgressCallback | None = None,
     output_schema: dict[str, Any] | None = None,
+    quick: bool = False,
 ) -> dict[str, Any]:
-    prompt = build_history_chat_prompt(store, branch_id, user_message, resource_paths=resource_paths)
+    prompt = build_history_chat_prompt(
+        store, branch_id, user_message, resource_paths=resource_paths, quick=quick,
+    )
     return call_claude_prompt(
         root, prompt, cwd=root, writable=False,
         progress=progress, output_schema=output_schema,
         system_extra=guiding_system_directive(info_chat_guiding_context(store, branch_id)),
+        quick=quick,
     )
 
 
@@ -11371,8 +11428,12 @@ def run_history_chat_turn(
     resource_paths: list[str] | None = None,
     progress: ProgressCallback | None = None,
     aside: bool = False,
+    quick: bool = False,
 ) -> dict[str, Any]:
     """One info-chat turn on a branch.
+
+    `quick` makes it a quick-chat turn: recorded like any info-chat turn, but
+    answered from the supplied context with web search as the only tool.
 
     `aside` marks it as a BTW lookup: a side question about the branch, asked
     whether or not a real turn is running. It leaves no trace — nothing goes into
@@ -11386,6 +11447,8 @@ def run_history_chat_turn(
     turn_id = new_turn_id()
     emit_progress(progress, "Preparing branch context")
     normalized_resources = normalize_branch_resource_paths(store, branch_id, resource_paths)
+    # Passed only when set, so a provider call without the option keeps working.
+    quick_options: dict[str, Any] = {"quick": True} if quick else {}
     if aside:
         result = call_provider_history_chat(
             selected_provider,
@@ -11395,13 +11458,14 @@ def run_history_chat_turn(
             user_message,
             resource_paths=normalized_resources,
             progress=progress,
+            **quick_options,
         )
         assistant = str(result.get("assistant") or "").strip() or "(No assistant message returned.)"
         payload = branch_payload(store, branch_id)
         payload["asideAnswer"] = assistant
         return payload
     emit_progress(progress, "Recording user message")
-    user_extra: dict[str, Any] = {"turnId": turn_id, "mode": "info-chat"}
+    user_extra: dict[str, Any] = {"turnId": turn_id, "mode": "info-chat", **quick_options}
     if normalized_resources:
         user_extra["resources"] = normalized_resources
     store.append_history(branch_id, "user", user_message, extra=user_extra)
@@ -11414,6 +11478,7 @@ def run_history_chat_turn(
         user_message,
         resource_paths=normalized_resources,
         progress=progress,
+        **quick_options,
     )
     assistant = str(result.get("assistant") or "").strip() or "(No assistant message returned.)"
     emit_progress(progress, "Saving assistant output")
@@ -11424,6 +11489,7 @@ def run_history_chat_turn(
         extra={
             "provider": selected_provider,
             "mode": "info-chat",
+            **quick_options,
             "turnId": turn_id,
             "artifacts": [],
             "approvalRequests": [],
@@ -11433,7 +11499,7 @@ def run_history_chat_turn(
         store,
         kind="info-chat",
         actor="user+agent",
-        summary=f"Info chat turn on {branch_id}",
+        summary=f"{'Quick' if quick else 'Info'} chat turn on {branch_id}",
         branch_id=branch_id,
         turn_id=turn_id,
         metadata={"provider": selected_provider, "resourcePaths": normalized_resources},
@@ -18162,6 +18228,8 @@ def make_handler(
                 # A BTW lookup answers from the branch and records nothing; see
                 # run_history_chat_turn.
                 aside = body.get("aside") is True
+                # Quick chat: the same turn with web search as its only tool.
+                quick = body.get("quick") is True
                 resources = request_resource_paths(body)
                 if not text:
                     self.send_json({"error": "message_required"}, status=400)
@@ -18198,6 +18266,7 @@ def make_handler(
                                 "text": text,
                                 "provider": provider,
                                 "resources": resources,
+                                "quick": quick,
                             },
                             root=root,
                         ),
@@ -18217,6 +18286,7 @@ def make_handler(
                         resource_paths=resources,
                         progress=progress,
                         aside=aside,
+                        quick=quick,
                     )
 
                 self.send_json(
@@ -18616,6 +18686,7 @@ def run_worker_claimed_job(
                 provider=provider,
                 resource_paths=resource_paths,
                 progress=progress,
+                quick=request_payload.get("quick") is True,
             )
         elif kind == "context-chat":
             payload = run_context_chat_turn(
