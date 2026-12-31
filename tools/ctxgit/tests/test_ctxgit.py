@@ -3678,6 +3678,87 @@ class CtxgitTest(unittest.TestCase):
             self.assertNotIn("--json-schema", seen[1][0])
             self.assertIn("Retry without the CLI JSON schema validator", seen[1][1]["input"])
 
+    def test_latest_model_mode_falls_back_to_opus_once_when_the_top_model_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ctxgit.ContextStore(root)
+            store.create_branch("AItrust")
+            config = ctxgit.load_json(root / ".ctxgit/config.json")
+            config.setdefault("llm", {}).setdefault("claude", {})["model"] = "latest"
+            ctxgit.dump_json(root / ".ctxgit/config.json", config)
+
+            class Completed:
+                def __init__(self, stdout: str = "", stderr: str = "", returncode: int = 0):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            answer = json.dumps({
+                "type": "result",
+                "result": json.dumps({"assistant": "opus answer", "artifacts": [], "approvalRequests": []}),
+            })
+            seen: list[list[str]] = []
+            original = ctxgit.subprocess.run
+            try:
+                def fake_run(cmd, **kwargs):
+                    if "auth" in cmd and "status" in cmd:
+                        return Completed(stdout="Logged in using Claude")
+                    seen.append(cmd)
+                    if len(seen) == 1:
+                        return Completed(
+                            stderr="API Error: model: fable is not available on your plan",
+                            returncode=1,
+                        )
+                    return Completed(stdout=answer)
+
+                ctxgit.subprocess.run = fake_run
+                result = ctxgit.call_claude_chat(root, store, "AItrust", "Please answer.")
+            finally:
+                ctxgit.subprocess.run = original
+
+            self.assertEqual(result["assistant"], "opus answer")
+            self.assertEqual(result["modelFallback"], "fable -> opus")
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][seen[0].index("--model") + 1], "fable")
+            self.assertEqual(seen[1][seen[1].index("--model") + 1], "opus")
+
+    def test_a_pinned_model_is_never_swapped_when_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ctxgit.ContextStore(root)
+            store.create_branch("AItrust")
+            config = ctxgit.load_json(root / ".ctxgit/config.json")
+            config.setdefault("llm", {}).setdefault("claude", {})["model"] = "fable"
+            ctxgit.dump_json(root / ".ctxgit/config.json", config)
+
+            class Completed:
+                def __init__(self, stdout: str = "", stderr: str = "", returncode: int = 0):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            seen: list[list[str]] = []
+            original = ctxgit.subprocess.run
+            try:
+                def fake_run(cmd, **kwargs):
+                    if "auth" in cmd and "status" in cmd:
+                        return Completed(stdout="Logged in using Claude")
+                    seen.append(cmd)
+                    return Completed(stderr="API Error: model: fable is not available on your plan", returncode=1)
+
+                ctxgit.subprocess.run = fake_run
+                with self.assertRaises(RuntimeError):
+                    ctxgit.call_claude_chat(root, store, "AItrust", "Please answer.")
+            finally:
+                ctxgit.subprocess.run = original
+            self.assertEqual(len(seen), 1)
+
+    def test_claude_model_unavailable_only_matches_model_refusals(self) -> None:
+        self.assertTrue(ctxgit.claude_model_unavailable("", "Error: model not found: fable"))
+        self.assertTrue(ctxgit.claude_model_unavailable('{"type":"not_found_error","message":"model: x"}', ""))
+        self.assertFalse(ctxgit.claude_model_unavailable("", "Rate limit reached"))
+        self.assertFalse(ctxgit.claude_model_unavailable("", "Service not available"))
+
     def test_claude_chat_uses_strict_schema_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3747,7 +3828,8 @@ class CtxgitTest(unittest.TestCase):
             store = ctxgit.ContextStore(root)
             store.create_branch("AItrust")
             offered = [item["id"] for item in ctxgit.LLM_PROVIDER_MODELS["claude"]]
-            self.assertEqual(offered[0], "fable")
+            self.assertEqual(offered[0], "latest", "the latest-model mode leads the list")
+            self.assertEqual(offered[1], "fable")
             self.assertIn("opus[1m]", offered)
 
             original = ctxgit.provider_status
@@ -3758,6 +3840,35 @@ class CtxgitTest(unittest.TestCase):
                     self.assertEqual(ctxgit.read_llm_config(root)["claude"]["model"], model)
                 with self.assertRaises(ValueError):
                     ctxgit.write_provider_config(root, {"provider": "claude", "model": "opus-9"})
+            finally:
+                ctxgit.provider_status = original
+
+    def test_latest_model_mode_resolves_to_the_top_model_at_run_time(self) -> None:
+        # `latest` is a mode, not a model: it is stored as-is and only becomes a
+        # concrete `--model` value when a CLI is launched.
+        self.assertEqual(ctxgit.resolve_llm_model("claude", "latest"), "fable")
+        self.assertEqual(ctxgit.resolve_llm_model("codex", "latest"), "gpt-6-astra")
+        self.assertEqual(ctxgit.resolve_llm_model("claude", " Latest "), "fable")
+        self.assertEqual(ctxgit.resolve_llm_model("claude", "opus"), "opus")
+        self.assertEqual(ctxgit.resolve_llm_model("codex", "gpt-5.6-sol"), "gpt-5.6-sol")
+        self.assertEqual(ctxgit.resolve_llm_model("claude", ""), "")
+        # Frontier stages follow the latest model; cheap stages stay cheap.
+        self.assertEqual(ctxgit.claude_stage_model("opus", "latest"), "fable")
+        self.assertEqual(ctxgit.claude_stage_model("haiku", "latest"), "haiku")
+        self.assertEqual(ctxgit.claude_stage_model("", "latest"), "fable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ctxgit.ContextStore(root)
+            store.create_branch("AItrust")
+            original = ctxgit.provider_status
+            ctxgit.provider_status = lambda _root: {"ok": True, "provider": "claude"}
+            try:
+                ctxgit.write_provider_config(root, {"provider": "claude", "model": "latest"})
+                # The config keeps the mode, so adding a newer model later moves it.
+                self.assertEqual(ctxgit.read_llm_config(root)["claude"]["model"], "latest")
+                ctxgit.write_provider_config(root, {"provider": "codex", "model": "latest"})
+                self.assertEqual(ctxgit.read_llm_config(root)["codex"]["model"], "latest")
             finally:
                 ctxgit.provider_status = original
 
@@ -4437,7 +4548,8 @@ class CodexModelListTest(unittest.TestCase):
 
     def test_astra_is_offered_and_accepted(self) -> None:
         offered = [item["id"] for item in ctxgit.LLM_PROVIDER_MODELS["codex"]]
-        self.assertEqual(offered[0], "gpt-6-astra", "the frontier model leads the list")
+        self.assertEqual(offered[0], "latest", "the latest-model mode leads the list")
+        self.assertEqual(offered[1], "gpt-6-astra", "the frontier model leads the concrete models")
         self.assertIn("gpt-5.6-sol", offered)
 
         with tempfile.TemporaryDirectory() as tmp:

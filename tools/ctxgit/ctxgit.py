@@ -6460,6 +6460,7 @@ def default_llm_config() -> dict[str, Any]:
 LLM_PROVIDER_MODELS = {
     # GPT-5.6 has three tiers (like Claude) -> keep all three.
     "codex": [
+        {"id": "latest", "label": "Latest (most capable)"},
         {"id": "gpt-6-astra", "label": "GPT-6 Astra (frontier)"},
         {"id": "gpt-5.6-sol", "label": "GPT-5.6 Sol"},
         {"id": "gpt-5.6-terra", "label": "GPT-5.6 Terra (balanced)"},
@@ -6471,6 +6472,7 @@ LLM_PROVIDER_MODELS = {
     # accepts them on an account entitled to it, so they are offered as separate
     # choices instead of silently becoming the default.
     "claude": [
+        {"id": "latest", "label": "Latest (most capable)"},
         {"id": "fable", "label": "Claude Fable (most capable)"},
         {"id": "fable[1m]", "label": "Claude Fable (1M context)"},
         {"id": "opus", "label": "Claude Opus (latest)"},
@@ -6479,6 +6481,28 @@ LLM_PROVIDER_MODELS = {
         {"id": "haiku", "label": "Claude Haiku (latest)"},
     ],
 }
+
+#: The "latest model" mode. Selecting it stores this id instead of a concrete
+#: model, and every CLI call resolves it at run time to the first concrete entry of
+#: the provider's list above. When a newer frontier model is added at the top of
+#: that list, projects and branches in this mode follow it without a config change.
+LATEST_MODEL_ID = "latest"
+
+#: What a `latest` Claude turn falls back to, once, when the account cannot run the
+#: top model. Opus is the strongest tier every Claude Code subscription can run.
+LATEST_CLAUDE_FALLBACK_MODEL = "opus"
+
+
+def resolve_llm_model(provider: str, model: Any) -> str:
+    """The concrete `--model` value for a configured model (`latest` -> top model)."""
+    model = str(model or "").strip()
+    if model.lower() != LATEST_MODEL_ID:
+        return model
+    for item in LLM_PROVIDER_MODELS.get(provider, []):
+        if item["id"] != LATEST_MODEL_ID:
+            return item["id"]
+    return ""
+
 
 #: Claude tier aliases, cheapest first. The agent library states a role's tier in
 #: this vocabulary, and the provider config stores one of these ids (possibly with
@@ -6506,7 +6530,7 @@ def claude_stage_model(role_model: Any, configured: Any) -> str:
     role that asks for Opus. Cheaper roles stay cheap.
     """
     role_model = str(role_model or "").strip()
-    configured = str(configured or "").strip()
+    configured = resolve_llm_model("claude", configured)
     if not role_model:
         return configured
     tier = claude_model_tier(role_model)
@@ -7004,7 +7028,7 @@ def call_codex_history_compaction(
                 str(output_path),
             ]
         )
-        model = str(codex_config.get("model") or "").strip()
+        model = resolve_llm_model("codex", codex_config.get("model"))
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
@@ -9816,7 +9840,7 @@ def call_codex_chat(
             "--output-last-message",
             str(output_path),
         ])
-        model = str(codex_config.get("model") or "").strip()
+        model = resolve_llm_model("codex", codex_config.get("model"))
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
@@ -9925,7 +9949,7 @@ def call_codex_history_chat(
                 str(output_path),
             ]
         )
-        model = str(codex_config.get("model") or "").strip()
+        model = resolve_llm_model("codex", codex_config.get("model"))
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
@@ -10025,7 +10049,7 @@ def call_codex_context_chat(
                 str(output_path),
             ]
         )
-        model = str(codex_config.get("model") or "").strip()
+        model = resolve_llm_model("codex", codex_config.get("model"))
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
@@ -10119,7 +10143,7 @@ def call_codex_prompt(
             "--output-schema", str(schema_path),
             "--output-last-message", str(output_path),
         ])
-        model = model_override or str(config.get("model") or "gpt-5.6-sol").strip()
+        model = resolve_llm_model("codex", model_override or config.get("model") or "gpt-5.6-sol")
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
@@ -10226,6 +10250,29 @@ def claude_session_lost(stdout: str, stderr: str) -> bool:
     branch left alone for a month comes back holding an id nothing answers to.
     """
     return "No conversation found with session ID" in f"{stdout}\n{stderr}"
+
+
+def claude_model_unavailable(stdout: str, stderr: str) -> bool:
+    """Whether Claude Code refused the turn because of the `--model` value itself.
+
+    Matched on the wording Claude Code and the API use for an unknown or
+    unentitled model, so an ordinary failure is never retried on another model.
+    """
+    detail = f"{stdout}\n{stderr}".lower()
+    if "model" not in detail:
+        return False
+    markers = (
+        "not_found_error",
+        "model not found",
+        "invalid model",
+        "unknown model",
+        "not available",
+        "does not have access",
+        "do not have access",
+        "not have access to",
+        "isn't available",
+    )
+    return any(marker in detail for marker in markers)
 
 
 def claude_structured_output_retry_failed(stdout: str, stderr: str) -> bool:
@@ -10420,6 +10467,9 @@ def call_claude_prompt(
     if system_extra:
         system_prompt += system_extra
 
+    requested_model = str(model_override or config.get("model") or "opus").strip()
+    active_model = [resolve_llm_model("claude", requested_model)]
+
     def build_cmd(*, strict_schema: bool) -> list[str]:
         command = resolve_claude_command(root)
         command.extend([
@@ -10476,7 +10526,7 @@ def call_claude_prompt(
                     mcp_tools=active_extension_mcp_tool_names(),
                 ),
             ])
-        model = model_override or str(config.get("model") or "opus").strip()
+        model = active_model[0]
         if model:
             command.extend(["--model", model])
         for path in external_writable_dirs(root, approved_external_paths or []):
@@ -10511,6 +10561,29 @@ def call_claude_prompt(
     except subprocess.TimeoutExpired as exc:
         raise ChatTimeoutError(f"Claude Code timed out after {timeout_seconds} seconds") from exc
     raw = completed.stdout.strip()
+    model_fallback = ""
+    if (
+        completed.returncode != 0
+        and requested_model.lower() == LATEST_MODEL_ID
+        and active_model[0] != LATEST_CLAUDE_FALLBACK_MODEL
+        and claude_model_unavailable(raw, completed.stderr)
+    ):
+        # `latest` asked for the top model and this account cannot run it. Retry
+        # once on Opus and say so in the job log, rather than failing a turn the
+        # user never pinned to that model.
+        model_fallback = f"{active_model[0]} -> {LATEST_CLAUDE_FALLBACK_MODEL}"
+        emit_progress(
+            progress,
+            f"Model {active_model[0]} is not available to this account; "
+            f"retrying on {LATEST_CLAUDE_FALLBACK_MODEL}",
+        )
+        active_model[0] = LATEST_CLAUDE_FALLBACK_MODEL
+        cmd = build_cmd(strict_schema=strict_structured_output)
+        try:
+            completed = run_claude(cmd, prompt)
+        except subprocess.TimeoutExpired as exc:
+            raise ChatTimeoutError(f"Claude Code timed out after {timeout_seconds} seconds") from exc
+        raw = completed.stdout.strip()
     if (
         completed.returncode != 0
         and session
@@ -10545,6 +10618,8 @@ def call_claude_prompt(
         parsed["provider"] = "claude"
         parsed["command"] = fallback_cmd + ["<prompt via stdin>"]
         parsed["structuredOutputFallback"] = True
+        if model_fallback:
+            parsed["modelFallback"] = model_fallback
         return parsed
     if completed.returncode != 0:
         raise RuntimeError(claude_error_summary(raw, completed.stderr, completed.returncode))
@@ -10552,6 +10627,8 @@ def call_claude_prompt(
     parsed = parse_claude_result(raw)
     parsed["provider"] = "claude"
     parsed["command"] = cmd + ["<prompt via stdin>"]
+    if model_fallback:
+        parsed["modelFallback"] = model_fallback
     return parsed
 
 
@@ -10680,7 +10757,7 @@ def call_claude_agent(
             "--json-schema",
             json.dumps(request.schema, ensure_ascii=False, separators=(",", ":")),
         ])
-    model = claude_stage_model(agent.get("model"), config.get("model"))
+    model = claude_stage_model(agent.get("model"), resolve_llm_model("claude", config.get("model")))
     if model:
         command.extend(["--model", model])
 
@@ -10792,7 +10869,7 @@ def call_codex_agent(
             "--output-last-message", str(output_path),
         ])
         tier = str(agent.get("model") or "").strip().lower()
-        model = CLAUDE_TO_CODEX_TIER.get(tier) or str(config.get("model") or "gpt-5.6-sol").strip()
+        model = CLAUDE_TO_CODEX_TIER.get(tier) or resolve_llm_model("codex", config.get("model") or "gpt-5.6-sol")
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
